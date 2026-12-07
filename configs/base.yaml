@@ -1,0 +1,17 @@
+model:
+  in_channels: 3
+  out_channels: 3
+  num_features: 32
+  temporal_blocks: [1, 1, 1]
+  pre_fusion_temporal_blocks: [1, 1, 1]
+  sparse_ratios: [0.10, 0.20, 0.30]
+  high_attn_heads: [2, 2, 2]
+  high_attn_ratio: 0.75
+
+protocol:
+  window_size: 3
+  temporal_padding: replicate
+  spatial_padding: reflect_bottom_right_to_multiple_of_4
+  output_frame: center
+  output_scaling: per_frame_minmax
+  precision: float32

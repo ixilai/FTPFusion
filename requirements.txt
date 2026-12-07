@@ -1,0 +1,5 @@
+einops>=0.6
+numpy>=1.23
+opencv-python>=4.7
+PyYAML>=6.0
+torch>=2.0
