@@ -8,13 +8,6 @@ from torch.nn import functional as F
 
 
 def RGB2YCrCb(rgb_image, with_CbCr=False):
-    """
-    Convert RGB format to YCrCb format.
-    Used in the intermediate results of the color space conversion, because the default size of rgb_image is [B, C, H, W].
-    :param rgb_image: image data in RGB format
-    :param with_CbCr: boolean flag to determine if Cb and Cr channels should be returned
-    :return: Y, CbCr (if with_CbCr is True), otherwise Y, Cb, Cr
-    """
     R, G, B = rgb_image[:, 0:1, ::], rgb_image[:, 1:2, ::], rgb_image[:, 2:3, ::]
     
     Y = 0.299 * R + 0.587 * G + 0.114 * B
@@ -29,21 +22,6 @@ def RGB2YCrCb(rgb_image, with_CbCr=False):
 
 
 class TemporalConsistency_loss(nn.Module):
-    """
-    Offset-aware low-frequency temporal loss
-
-    输入:
-        V_f  : [B, T, C, H, W] 融合输出序列
-        V_vi : [B, T, C, H, W] 可见光GT序列
-        V_ir : [B, T, C, H, W] 红外GT序列，可选
-
-    功能:
-        1) 只在低频域建模
-        2) 显式估计 neighbor -> center 的小平移
-        3) 对齐后比较低频残差
-        4) 用梯度项增强对小偏移的敏感性
-    """
-
     def __init__(
         self,
         kernel_size=9,
@@ -116,11 +94,6 @@ class TemporalConsistency_loss(nn.Module):
         return (x - mean) / std
 
     def _shift_2d(self, x, dx, dy):
-        """
-        x: [N, C, H, W]
-        dx > 0: 向右平移
-        dy > 0: 向下平移
-        """
         n, c, h, w = x.shape
 
         pad_l = max(dx, 0)
@@ -135,11 +108,6 @@ class TemporalConsistency_loss(nn.Module):
         return x_pad[:, :, y0:y0 + h, x0:x0 + w]
 
     def _warp_by_shift(self, x, shift):
-        """
-        x: [B, C, H, W]
-        shift: [B, 2] -> (dx, dy)
-        使用 grid_sample 做亚像素平移
-        """
         b, c, h, w = x.shape
         device = x.device
         dtype = x.dtype
@@ -164,13 +132,6 @@ class TemporalConsistency_loss(nn.Module):
         )
 
     def _estimate_shift_pair(self, src, tgt):
-        """
-        估计 src -> tgt 的小范围平移
-        src, tgt: [N, 1, H, W]
-        return:
-            shift: [N, 2]
-            prob : [N, K]
-        """
         shift_candidates = []
         costs = []
 
@@ -197,13 +158,6 @@ class TemporalConsistency_loss(nn.Module):
         return conf.clamp(0.0, 1.0)
 
     def _estimate_neighbor_to_center(self, video):
-        """
-        video: [B, T, 1, H, W]
-        return:
-            shifts: [B, T, 2]
-            confs : [B, T]
-        中心帧偏移固定为0，邻帧估计 neighbor -> center
-        """
         b, t, c, h, w = video.shape
         assert c == 1, 'Shift estimation expects single-channel input.'
 
@@ -255,15 +209,6 @@ class TemporalConsistency_loss(nn.Module):
         return w_vi * x_vi + w_ir * x_ir
 
     def forward(self, V_f, V_vi, V_ir=None):
-        """
-        Args:
-            V_f  : [B, T, C, H, W]
-            V_vi : [B, T, C, H, W]
-            V_ir : [B, T, C, H, W] or None
-
-        Returns:
-            scalar loss
-        """
         assert V_f.dim() == 5 and V_vi.dim() == 5, \
             'TemporalConsistency_loss expects 5D inputs.'
         assert V_f.shape == V_vi.shape, \
@@ -274,7 +219,6 @@ class TemporalConsistency_loss(nn.Module):
 
         center = V_f.size(1) // 2
 
-        # 1) 低频域
         x_f = self._rgb_to_gray(V_f) if self.use_gray else V_f
         x_vi = self._rgb_to_gray(V_vi) if self.use_gray else V_vi
         x_ir = self._rgb_to_gray(V_ir) if (V_ir is not None and self.use_gray) else V_ir
@@ -283,7 +227,7 @@ class TemporalConsistency_loss(nn.Module):
         low_vi = self._lowpass(x_vi)
         low_ir = self._lowpass(x_ir) if x_ir is not None else None
 
-        # 2) 用标准化低频估计偏移，减少亮度漂移影响
+
         n_f = self._normalize_framewise(low_f)
         n_vi = self._normalize_framewise(low_vi)
         n_ir = self._normalize_framewise(low_ir) if low_ir is not None else None
@@ -305,7 +249,7 @@ class TemporalConsistency_loss(nn.Module):
             if i == center:
                 continue
 
-            # 3) VI/IR 融合参考偏移
+
             if shift_ir is not None:
                 shift_ref = self._blend_reference(
                     shift_vi[:, i], shift_ir[:, i],
@@ -314,10 +258,10 @@ class TemporalConsistency_loss(nn.Module):
             else:
                 shift_ref = shift_vi[:, i]
 
-            # 4) 偏移监督
+   
             loss_shift = loss_shift + F.smooth_l1_loss(shift_f[:, i], shift_ref)
 
-            # 5) 对齐后低频残差
+         
             low_f_i_warp = self._warp_by_shift(low_f[:, i], shift_ref)
             low_f_c = low_f[:, center]
             res_f = low_f_i_warp - low_f_c
@@ -340,7 +284,7 @@ class TemporalConsistency_loss(nn.Module):
 
             loss_align = loss_align + self._charbonnier(res_f - res_ref).mean()
 
-            # 6) 残差梯度项
+  
             gx_f, gy_f = self._spatial_grad(res_f)
             gx_r, gy_r = self._spatial_grad(res_ref)
 
@@ -373,9 +317,9 @@ class Fusion_loss(nn.Module):
         self.loss_func_max = L_Intensity_Max()
         self.loss_func_consist = L_Intensity_Consist()
         self.loss_func_color = L_Color()
-        # self.loss_func_fft = FrequencyLoss()
+       
 
-    # ir_compose=1.2 grad_weight=5
+   
     def forward(self, img_f, img_ir, img_vi, int_weight=15, consist_weight=1, ssim_ir_weight=1, ssim_weight=1, ir_compose=0.5, color_weight=100, grad_weight=1, fft_weight=0.05, regular=False):
         Y_vi, Cb_vi, Cr_vi = RGB2YCrCb(img_vi)
         Y_ir, _, _ = RGB2YCrCb(img_ir)
@@ -432,12 +376,12 @@ class L_Gradient_Max(nn.Module):
         self.grad_operator = Gradient()
 
     def forward(self, img_f, img_vi, img_ir):
-        # 计算融合图像的梯度
+       
         grad_f_x, grad_f_y = self.grad_operator(img_f)
-        ## 计算源图像的梯度
+       
         grad_vi_x, grad_vi_y = self.grad_operator(img_vi)
         grad_ir_x, grad_ir_y = self.grad_operator(img_ir)
-        # 计算梯度幅值最大值一致性损失
+        
         loss = F.l1_loss(grad_f_x, torch.max(grad_vi_x, grad_ir_x)) + F.l1_loss(grad_f_y, torch.max(grad_vi_y, grad_ir_y))
         return loss
 
@@ -468,7 +412,6 @@ def create_window(window_size, channel=1):
 
 
 def ssim(img1, img2, window_size=24, window=None, size_average=True, val_range=None):
-    # Value range can be different from 255. Other common ranges are 1 (sigmoid) and 2 (tanh).
     if val_range is None:
         if torch.max(img1) > 128:
             max_val = 255
@@ -488,7 +431,7 @@ def ssim(img1, img2, window_size=24, window=None, size_average=True, val_range=N
     if window is None:
         real_size = min(window_size, height, width)
         window = create_window(real_size, channel=channel).to(img1.device)
-    # print(img1.device, window.device)
+
     mu1 = F.conv2d(img1, window, padding=padd, groups=channel)
     mu2 = F.conv2d(img2, window, padding=padd, groups=channel)
 
@@ -505,7 +448,7 @@ def ssim(img1, img2, window_size=24, window=None, size_average=True, val_range=N
 
     v1 = 2.0 * sigma12 + C2
     v2 = sigma1_sq + sigma2_sq + C2
-    cs = torch.mean(v1 / v2)  # contrast sensitivity
+    cs = torch.mean(v1 / v2)  
 
     ssim_map = ((2 * mu1_mu2 + C1) * v1) / ((mu1_sq + mu2_sq + C1) * v2)
 
@@ -524,7 +467,7 @@ class L_SSIM(torch.nn.Module):
         self.size_average = size_average
         self.val_range = val_range
 
-        # Assume 1 channel for SSIM
+        
         self.channel = 1
         self.window = create_window(window_size)
 
