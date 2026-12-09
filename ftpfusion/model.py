@@ -73,23 +73,6 @@ def _make_gn(num_channels, max_groups=8):
 
 
 class Conv3DLite(nn.Module):
-    """
-    Residual depthwise-separable 3D convolution block.
-
-    Structure:
-        shortcut
-          |------------------------------|
-          v                              |
-      1x1x1 pw -> GN -> LeakyReLU        |
-      3x3x3 dw -> GN -> LeakyReLU        + -> LeakyReLU
-      1x1x1 pw -> GN --------------------|
-
-    Args:
-        in_channels: input channels
-        out_channels: output channels
-        expand_ratio: hidden expansion ratio
-        gn_groups: max group number for GroupNorm
-    """
     def __init__(self, in_channels, out_channels, expand_ratio=1.0, gn_groups=8):
         super().__init__()
 
@@ -207,22 +190,6 @@ class TemporalRefineLite(nn.Module):
 # =========================
 
 class FrequencyDecompose(nn.Module):
-    """
-    Multi-scale frequency decomposition
-    low  = sum_i w_i * blur_i(x)
-    high = x - low
-
-    特点：
-    1. 多尺度平滑核（默认 3/5/7）
-    2. 可学习尺度权重（softmax 归一化）
-    3. 保持和原版一致的调用方式：low, high = self.decomp(x)
-
-    输入:
-        x: [B, C, H, W]
-    输出:
-        low:  [B, C, H, W]
-        high: [B, C, H, W]
-    """
     def __init__(
         self,
         kernel_sizes=(3, 5, 7),
@@ -246,7 +213,7 @@ class FrequencyDecompose(nn.Module):
             nn.AvgPool2d(kernel_size=k, stride=1) for k in self.kernel_sizes
         ])
 
-        # 多尺度融合权重
+
         if learnable:
             self.scale_logits = nn.Parameter(torch.zeros(len(self.kernel_sizes)))
         else:
@@ -257,7 +224,7 @@ class FrequencyDecompose(nn.Module):
             )
 
     def forward(self, x):
-        # 多尺度 low-frequency 候选
+
         low_list = []
         for pad, pool in zip(self.pads, self.pools):
             low_i = pool(pad(x))
@@ -266,13 +233,12 @@ class FrequencyDecompose(nn.Module):
         # [S, B, C, H, W]
         low_stack = torch.stack(low_list, dim=0)
 
-        # softmax 权重融合
-        weights = torch.softmax(self.scale_logits, dim=0)  # [S]
-        weights = weights.view(-1, 1, 1, 1, 1)            # [S,1,1,1,1]
+
+        weights = torch.softmax(self.scale_logits, dim=0) 
+        weights = weights.view(-1, 1, 1, 1, 1)           
 
         low = (weights * low_stack).sum(dim=0)
 
-        # 高频残差
         if self.use_residual_high:
             high = x - low
         else:
@@ -281,16 +247,6 @@ class FrequencyDecompose(nn.Module):
         return low, high
 
 class LowFreqTemporalPerturbation(nn.Module):
-    """
-    面向低频分支的时间扰动模块
-    目标：
-    1) 训练时对低频序列施加轻微时间扰动，提升鲁棒性
-    2) 不引入首尾环绕伪周期
-    3) 尽量保持低频基底稳定
-
-    输入 / 输出:
-        x: [B, T, C, H, W]
-    """
     def __init__(
         self,
         channels,
@@ -315,8 +271,7 @@ class LowFreqTemporalPerturbation(nn.Module):
 
         hidden = max(1, int(channels * hidden_ratio))
 
-        # 根据低频序列的时间变化幅度生成 gate
-        # 这里只沿时间建模，不主动强化空间细节
+
         self.temporal_gate = nn.Sequential(
             nn.Conv1d(channels, hidden, kernel_size=3, padding=1, bias=False),
             nn.GELU(),
@@ -324,16 +279,12 @@ class LowFreqTemporalPerturbation(nn.Module):
             nn.Sigmoid()
         )
 
-        # 全局扰动强度，初值较小
+
         init_mix = float(min(max(init_mix, 1e-4), 1 - 1e-4))
         self.global_scale = nn.Parameter(torch.logit(torch.tensor(init_mix)))
 
     @staticmethod
     def shift_with_pad(x, shift, direction="backward"):
-        """
-        非环绕时间偏移
-        x: [B, T, C, H, W]
-        """
         if shift <= 0:
             return x
 
@@ -341,12 +292,10 @@ class LowFreqTemporalPerturbation(nn.Module):
         shift = min(shift, T - 1)
 
         if direction == "backward":
-            # 向过去对齐：前面复制首帧
             pad = x[:, :1].expand(B, shift, C, H, W)
             return torch.cat([pad, x[:, :-shift]], dim=1)
 
         elif direction == "forward":
-            # 向未来对齐：后面复制末帧
             pad = x[:, -1:].expand(B, shift, C, H, W)
             return torch.cat([x[:, shift:], pad], dim=1)
 
@@ -354,31 +303,20 @@ class LowFreqTemporalPerturbation(nn.Module):
             raise ValueError(f"Unsupported direction: {direction}")
 
     def build_temporal_activity(self, x):
-        """
-        用低频分量的帧间变化生成时间活动图
-        x: [B, T, C, H, W]
-        return:
-            gate: [B, T, C, 1, 1]
-        """
-        # 低频分支里更关心整体趋势，因此先做空间平均
-        seq = x.mean(dim=(-1, -2))  # [B, T, C]
+        seq = x.mean(dim=(-1, -2))  
 
-        # 双边差分，避免单向偏置
-        activity = torch.zeros_like(seq)           # [B, T, C]
-        delta = (seq[:, 1:] - seq[:, :-1]).abs()  # [B, T-1, C]
+        activity = torch.zeros_like(seq)         
+        delta = (seq[:, 1:] - seq[:, :-1]).abs()  
 
         activity[:, 1:] += delta
         activity[:, :-1] += delta
         activity = 0.5 * activity
 
-        gate = self.temporal_gate(activity.transpose(1, 2))  # [B, C, T]
-        gate = gate.transpose(1, 2).unsqueeze(-1).unsqueeze(-1)  # [B, T, C, 1, 1]
+        gate = self.temporal_gate(activity.transpose(1, 2))  
+        gate = gate.transpose(1, 2).unsqueeze(-1).unsqueeze(-1)  
         return gate
 
     def forward(self, x):
-        """
-        x: [B, T, C, H, W]
-        """
         B, T, C, H, W = x.shape
 
         if T <= 1:
@@ -394,7 +332,7 @@ class LowFreqTemporalPerturbation(nn.Module):
         max_valid_shift = min(self.max_shift, T - 1)
         gate = self.build_temporal_activity(x)  # [B, T, C, 1, 1]
 
-        # 用 torch.chunk 防止通道数不能整除 groups 的问题
+
         chunks = torch.chunk(x, self.groups, dim=2)
         perturbed_chunks = []
 
@@ -407,7 +345,7 @@ class LowFreqTemporalPerturbation(nn.Module):
                     device=x.device
                 ).item()
             else:
-                # 测试阶段若启用扰动，则使用确定性 shift
+
                 s = (i % max_valid_shift) + 1
 
             x_prev = self.shift_with_pad(chunk, s, direction="backward")
@@ -435,25 +373,10 @@ import torch.nn as nn
 
 
 class EnhancedLocalSTConv(nn.Module):
-    """
-    轻量增强版 3D 时空局部建模模块
-    目标：
-    1. 保持参数量较低
-    2. 增强低频分支里的空间建模能力
-    3. 引入轻量多尺度空间感知
-
-    设计：
-    - 先做时间方向 depthwise 卷积
-    - 再做两条空间分支：
-        a) 局部空间卷积
-        b) 膨胀空间卷积（扩大感受野）
-    - 用 1x1x1 做融合
-    - 残差连接增强稳定性
-    """
     def __init__(self, channels, kt=3, kh=3, kw=3, dilation_spatial=2):
         super().__init__()
 
-        # 1) 先做时间建模：只沿 T 方向卷积，参数很省
+       
         self.temporal_dw = nn.Conv3d(
             channels,
             channels,
@@ -464,7 +387,7 @@ class EnhancedLocalSTConv(nn.Module):
             bias=False,
         )
 
-        # 2) 空间局部分支：标准 depthwise 空间卷积
+
         self.spatial_dw_local = nn.Conv3d(
             channels,
             channels,
@@ -475,7 +398,7 @@ class EnhancedLocalSTConv(nn.Module):
             bias=False,
         )
 
-        # 3) 空间大感受野分支：dilated depthwise 空间卷积
+
         self.spatial_dw_dilated = nn.Conv3d(
             channels,
             channels,
@@ -487,14 +410,14 @@ class EnhancedLocalSTConv(nn.Module):
             bias=False,
         )
 
-        # 4) 轻量融合：先拼接，再用 1x1x1 降回 channels
+
         self.fuse = nn.Sequential(
             nn.Conv3d(channels * 2, channels, kernel_size=1, bias=False),
             nn.GELU(),
             nn.Conv3d(channels, channels, kernel_size=1, bias=True),
         )
 
-        # 5) 轻量门控，增强有效特征
+
         hidden = max(channels // 8, 4)
         self.gate = nn.Sequential(
             nn.AdaptiveAvgPool3d(1),
@@ -509,37 +432,25 @@ class EnhancedLocalSTConv(nn.Module):
     def forward(self, x):
         identity = x
 
-        # 时间建模
+
         x_t = self.temporal_dw(x)
 
-        # 两个空间尺度
         x_local = self.spatial_dw_local(x_t)
         x_dilated = self.spatial_dw_dilated(x_t)
 
-        # 多尺度融合
+
         x_ms = torch.cat([x_local, x_dilated], dim=1)
         out = self.fuse(x_ms)
 
-        # 轻量门控
+
         out = out * self.gate(out)
 
-        # 残差
+ 
         out = self.act(out + identity)
         return out
 
 
 class EnhancedLowFreqTemporalModule(nn.Module):
-    """
-    性能优先版低频时空增强模块
-
-    结构：
-    1) 低频时间扰动分支：提升时序鲁棒性
-    2) 轻量级局部 3D 时空分支：补充低频中残留的结构细节与缓慢演化
-    3) 时序-通道门控 + 残差缩放：稳定训练，防止 3D 分支过度注入
-
-    输入 / 输出:
-        x: [B, T, C, H, W]
-    """
     def __init__(
         self,
         channels,
@@ -558,7 +469,7 @@ class EnhancedLowFreqTemporalModule(nn.Module):
         self.channels = channels
         self.preserve_temporal_mean = preserve_temporal_mean
 
-        # 分支 1：低频时间扰动
+ 
         self.perturb_module = LowFreqTemporalPerturbation(
             channels=channels,
             groups=groups,
@@ -566,27 +477,14 @@ class EnhancedLowFreqTemporalModule(nn.Module):
             hidden_ratio=hidden_ratio,
             perturb_prob=perturb_prob,
             use_symmetric=use_symmetric,
-            preserve_temporal_mean=False,   # 最后统一做 mean preserve
+            preserve_temporal_mean=False,   
             apply_in_eval=apply_in_eval,
             init_mix=perturb_init_mix,
         )
 
-        # 分支 2：轻量级局部 3D 时空建模
-        # depthwise 3D conv + pointwise conv
+
         kt, kh, kw = st_kernel
-        # self.local_st_conv = nn.Sequential(
-        #     nn.Conv3d(
-        #         channels,
-        #         channels,
-        #         kernel_size=(kt, kh, kw),
-        #         stride=1,
-        #         padding=(kt // 2, kh // 2, kw // 2),
-        #         groups=channels,
-        #         bias=False,
-        #     ),
-        #     nn.GELU(),
-        #     nn.Conv3d(channels, channels, kernel_size=1, bias=True),
-        # )
+
 
         self.local_st_conv = EnhancedLocalSTConv(
             channels=channels,
@@ -598,8 +496,7 @@ class EnhancedLowFreqTemporalModule(nn.Module):
 
         hidden = max(1, int(channels * hidden_ratio))
 
-        # 时序-通道门控：控制 3D 分支注入强度
-        # 只用全局时序趋势做 gate，避免过于激进的空间重写
+
         self.st_gate = nn.Sequential(
             nn.Conv3d(channels, hidden, kernel_size=(3, 1, 1), padding=(1, 0, 0), bias=False),
             nn.GELU(),
@@ -607,7 +504,7 @@ class EnhancedLowFreqTemporalModule(nn.Module):
             nn.Sigmoid()
         )
 
-        # 3D 分支残差缩放，初始化为 0，训练更稳
+
         self.st_alpha = nn.Parameter(torch.zeros(1))
 
     def forward(self, x):
@@ -619,25 +516,25 @@ class EnhancedLowFreqTemporalModule(nn.Module):
         if T <= 1:
             return x
 
-        # 1) 低频时间扰动
-        x_p = self.perturb_module(x)  # [B, T, C, H, W]
+       
+        x_p = self.perturb_module(x) 
 
-        # 2) 局部 3D 时空分支
-        x_3d = btchw_to_bcthw(x_p)   # [B, C, T, H, W]
+        
+        x_3d = btchw_to_bcthw(x_p)   
         x_st = self.local_st_conv(x_3d)
 
-        # 3) 时序-通道 gate
-        pooled = x_3d.mean(dim=(-1, -2), keepdim=True)  # [B, C, T, 1, 1]
+       
+        pooled = x_3d.mean(dim=(-1, -2), keepdim=True)  
         gate = self.st_gate(pooled)
 
-        # 4) 残差融合
+       
         out_3d = torch.tanh(self.st_alpha) * gate * x_st
         out = x_3d + out_3d
 
-        # 转回 [B, T, C, H, W]
+       
         out = bcthw_to_btchw(out)
 
-        # 5) 保持时间均值，稳定低频基底
+        
         if self.preserve_temporal_mean:
             out = out - out.mean(dim=1, keepdim=True) + x.mean(dim=1, keepdim=True)
 
@@ -664,21 +561,6 @@ def _make_divisible(v, divisor):
 
 
 class SparseCrossModalSTAttentionLite(nn.Module):
-    """
-    Aggressive high-speed version.
-
-    Main changes compared with the original version:
-    1) Replace token-level sparse selection with block-level sparse selection.
-    2) Avoid full-token zeros_like + scatter_ writeback.
-    3) Use scaled_dot_product_attention on selected dense blocks.
-    4) Keep local 3D branch.
-    5) Keep input/output shape unchanged: [b, t, c, h, w].
-
-    Notes:
-    - This version is more aggressive and not strictly equivalent to the original.
-    - It is designed to improve runtime efficiency and reduce memory pressure.
-    """
-
     def __init__(
         self,
         channels,
@@ -701,17 +583,17 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         self.attn_dim = attn_dim
         self.head_dim = attn_dim // num_heads
 
-        # input / output projection
+        
         self.in_proj = nn.Linear(channels, attn_dim, bias=False)
         self.out_proj = nn.Linear(attn_dim, channels, bias=True)
 
-        # norm
+       
         self.norm_ir_q = nn.LayerNorm(attn_dim)
         self.norm_vi_q = nn.LayerNorm(attn_dim)
         self.norm_ir_kv = nn.LayerNorm(attn_dim)
         self.norm_vi_kv = nn.LayerNorm(attn_dim)
 
-        # explicit qkv
+        
         self.ir_q_proj = nn.Linear(attn_dim, attn_dim, bias=False)
         self.ir_k_proj = nn.Linear(attn_dim, attn_dim, bias=False)
         self.ir_v_proj = nn.Linear(attn_dim, attn_dim, bias=False)
@@ -734,7 +616,7 @@ class SparseCrossModalSTAttentionLite(nn.Module):
             nn.Linear(hidden_dim, attn_dim, bias=True)
         )
 
-        # position embedding for block centers
+        
         pos_hidden_dim = max(attn_dim, int(attn_dim * pos_hidden_ratio))
         self.pos_mlp = nn.Sequential(
             nn.Linear(3, pos_hidden_dim, bias=True),
@@ -744,7 +626,7 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         self.pos_scale_q = nn.Parameter(torch.ones(1, 1, attn_dim))
         self.pos_scale_k = nn.Parameter(torch.ones(1, 1, attn_dim))
 
-        # optional lightweight gate to stabilize cross-modal fusion
+        
         self.gate_ir = nn.Sequential(
             nn.Linear(attn_dim * 2, attn_dim, bias=True),
             nn.GELU(),
@@ -758,7 +640,7 @@ class SparseCrossModalSTAttentionLite(nn.Module):
             nn.Sigmoid()
         )
 
-        # local branch unchanged
+    
         self.local_dw_ir = nn.Conv3d(
             channels, channels,
             kernel_size=(3, 3, 3),
@@ -803,19 +685,19 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         return score  # [b, t, h, w]
 
     def _reshape_heads(self, x):
-        # [b, n, d] -> [b, heads, n, head_dim]
+
         b, n, d = x.shape
         x = x.view(b, n, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
         return x
 
     def _merge_heads(self, x):
-        # [b, heads, n, head_dim] -> [b, n, d]
+    
         b, h, n, hd = x.shape
         x = x.transpose(1, 2).contiguous().view(b, n, h * hd)
         return x
 
     def _pad_to_patch(self, x, patch_h, patch_w):
-        # x: [b, t, c, h, w]
+
         b, t, c, h, w = x.shape
         pad_h = (patch_h - h % patch_h) % patch_h
         pad_w = (patch_w - w % patch_w) % patch_w
@@ -827,18 +709,12 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         return x, h, w, h + pad_h, w + pad_w
 
     def _compute_block_score(self, score_map, patch_h, patch_w):
-        """
-        score_map: [b, t, h, w]
-        return:
-            block_score: [b, num_blocks]
-            grid_h, grid_w
-        """
         b, t, h, w = score_map.shape
         x = score_map.reshape(b * t, 1, h, w)
         x = F.avg_pool2d(x, kernel_size=(patch_h, patch_w), stride=(patch_h, patch_w))
         gh, gw = x.shape[-2:]
         x = x.view(b, t, gh, gw)
-        block_score = x.mean(dim=1).reshape(b, gh * gw)  # fuse temporal scores at block level
+        block_score = x.mean(dim=1).reshape(b, gh * gw)  
         return block_score, gh, gw
 
     def _get_block_centers(self, block_idx, gh, gw, t, dtype, device):
@@ -867,11 +743,11 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         else:
             tau = torch.zeros(1, device=device, dtype=torch.float32)
 
-        yy = yy.unsqueeze(1).expand(-1, t, -1)     # [b, t, k_blk]
-        xx = xx.unsqueeze(1).expand(-1, t, -1)     # [b, t, k_blk]
+        yy = yy.unsqueeze(1).expand(-1, t, -1)    
+        xx = xx.unsqueeze(1).expand(-1, t, -1)     
         tau = tau.view(1, t, 1).expand(b, -1, k_blk)
 
-        coords = torch.stack([tau, yy, xx], dim=-1)     # [b, t, k_blk, 3]
+        coords = torch.stack([tau, yy, xx], dim=-1)    
         coords = coords.reshape(b, t * k_blk, 3).to(dtype=dtype)
         return coords
 
@@ -884,7 +760,6 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         """
         b, t, c, hp, wp = x.shape
 
-        # [b,t,c,gh,patch_h,gw,patch_w] -> [b,gh,gw,t,c,patch_h,patch_w]
         x_blocks = x.view(b, t, c, gh, patch_h, gw, patch_w)
         x_blocks = x_blocks.permute(0, 3, 5, 1, 2, 4, 6).contiguous()
         x_blocks = x_blocks.view(b, gh * gw, t, c, patch_h, patch_w)
@@ -894,12 +769,6 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         return blocks
 
     def _scatter_sparse_blocks_add(self, base, update, block_idx, gh, gw, patch_h, patch_w):
-        """
-        base:   [b, t, c, hp, wp]
-        update: [b, k_blk, t, c, patch_h, patch_w]
-        block_idx: [b, k_blk]
-        return base + sparse update
-        """
         b, t, c, hp, wp = base.shape
         k_blk = block_idx.shape[1]
 
@@ -923,53 +792,52 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         ph = self.patch_size
         pw = self.patch_size
 
-        # 1) pad to patch-aligned size
+        
         ir_pad, orig_h, orig_w, hp, wp = self._pad_to_patch(ir, ph, pw)
         vi_pad, _, _, _, _ = self._pad_to_patch(vi, ph, pw)
 
-        # 2) block score from joint score map
-        score_map = self._joint_score(ir_pad, vi_pad)                  # [b,t,hp,wp]
-        block_score, gh, gw = self._compute_block_score(score_map, ph, pw)  # [b,gh*gw]
+       
+        score_map = self._joint_score(ir_pad, vi_pad)           
+        block_score, gh, gw = self._compute_block_score(score_map, ph, pw)  
 
         num_blocks = gh * gw
         k_blk = max(1, int(num_blocks * self.sparse_ratio))
         if self.max_blocks_cap is not None:
             k_blk = min(k_blk, self.max_blocks_cap)
 
-        topk_blk = torch.topk(block_score, k=k_blk, dim=1, largest=True, sorted=False).indices  # [b,k_blk]
+        topk_blk = torch.topk(block_score, k=k_blk, dim=1, largest=True, sorted=False).indices  
 
-        # 3) extract selected blocks
-        ir_blk = self._extract_sparse_blocks(ir_pad, topk_blk, gh, gw, ph, pw)  # [b,k,t,c,ph,pw]
+        
+        ir_blk = self._extract_sparse_blocks(ir_pad, topk_blk, gh, gw, ph, pw)  
         vi_blk = self._extract_sparse_blocks(vi_pad, topk_blk, gh, gw, ph, pw)
 
-        # 4) flatten inside each selected block
-        # [b,k,t,c,ph,pw] -> [b,k,t*ph*pw,c]
+    
         ir_tok = rearrange(ir_blk, 'b k t c ph pw -> b k (t ph pw) c').contiguous()
         vi_tok = rearrange(vi_blk, 'b k t c ph pw -> b k (t ph pw) c').contiguous()
 
-        # merge block dimension into batch for dense block-wise attention
+    
         ir_tok = rearrange(ir_tok, 'b k n c -> (b k) n c').contiguous()
         vi_tok = rearrange(vi_tok, 'b k n c -> (b k) n c').contiguous()
 
-        # 5) content proj
-        ir_base = self.in_proj(ir_tok)   # [(b*k), n_blk, d]
+      
+        ir_base = self.in_proj(ir_tok)  
         vi_base = self.in_proj(vi_tok)
 
-        # 6) positional embedding using block centers, repeated over T
+       
         coords = self._get_block_centers(
             topk_blk, gh, gw, t,
             dtype=ir_base.dtype,
             device=ir_base.device
-        )  # [b, t*k_blk, 3]
+        ) 
 
-        # expand each block center to all pixels within the block
+
         n_per_block = t * ph * pw
-        coords = coords.view(b, t, k_blk, 3).permute(0, 2, 1, 3).contiguous()  # [b,k,t,3]
+        coords = coords.view(b, t, k_blk, 3).permute(0, 2, 1, 3).contiguous() 
         coords = coords.unsqueeze(3).unsqueeze(4).expand(-1, -1, -1, ph, pw, -1)
         coords = coords.reshape(b * k_blk, n_per_block, 3)
-        pos = self.pos_mlp(coords)   # [(b*k), n_blk, d]
+        pos = self.pos_mlp(coords)   
 
-        # 7) norm + qkv
+       
         ir_q = self.norm_ir_q(ir_base + self.pos_scale_q * pos)
         vi_q = self.norm_vi_q(vi_base + self.pos_scale_q * pos)
         ir_kv = self.norm_ir_kv(ir_base + self.pos_scale_k * pos)
@@ -982,7 +850,7 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         vi_kh = self._reshape_heads(self.vi_k_proj(vi_kv))
         vi_vh = self._reshape_heads(self.vi_v_proj(vi_kv))
 
-        # 8) bidirectional cross attention inside selected dense blocks
+        
         ir_attn = F.scaled_dot_product_attention(
             ir_qh, vi_kh, vi_vh,
             attn_mask=None, dropout_p=0.0, is_causal=False
@@ -995,7 +863,7 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         ir_attn = self._merge_heads(ir_attn)
         vi_attn = self._merge_heads(vi_attn)
 
-        # 9) gated residual update
+  
         gate_ir = self.gate_ir(torch.cat([ir_base, ir_attn], dim=-1))
         gate_vi = self.gate_vi(torch.cat([vi_base, vi_attn], dim=-1))
 
@@ -1005,10 +873,10 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         ir_sel = ir_sel + self.mlp_ir(self.norm_ir_ffn(ir_sel))
         vi_sel = vi_sel + self.mlp_vi(self.norm_vi_ffn(vi_sel))
 
-        ir_out = self.out_proj(ir_sel)   # [(b*k), n_blk, c]
+        ir_out = self.out_proj(ir_sel)  
         vi_out = self.out_proj(vi_sel)
 
-        # delta on selected blocks only
+       
         delta_ir_blk = ir_out - ir_tok
         delta_vi_blk = vi_out - vi_tok
 
@@ -1017,30 +885,24 @@ class SparseCrossModalSTAttentionLite(nn.Module):
         delta_vi_blk = rearrange(delta_vi_blk, '(b k) (t ph pw) c -> b k t c ph pw',
                                  b=b, k=k_blk, t=t, ph=ph, pw=pw)
 
-        # 10) scatter sparse block updates back
+     
         attn_ir = self._scatter_sparse_blocks_add(ir_pad, delta_ir_blk, topk_blk, gh, gw, ph, pw)
         attn_vi = self._scatter_sparse_blocks_add(vi_pad, delta_vi_blk, topk_blk, gh, gw, ph, pw)
 
-        # remove padding
+     
         attn_ir = attn_ir[:, :, :, :orig_h, :orig_w].contiguous()
         attn_vi = attn_vi[:, :, :, :orig_h, :orig_w].contiguous()
 
-        # 11) local branch
+      
         local_ir = self._local_branch(ir, self.local_dw_ir, self.local_pw_ir)
         local_vi = self._local_branch(vi, self.local_dw_vi, self.local_pw_vi)
 
-        # final
+      
         ir = attn_ir + local_ir
         vi = attn_vi + local_vi
         return ir, vi
 
 class LowSharedTemporalMixerLite(nn.Module):
-    """
-    Version-A low-frequency shared temporal mixer.
-
-    It keeps the low-frequency branch biased toward temporally stable / shared
-    semantics, but still injects weak global temporal context before fusion.
-    """
     def __init__(self, channels, reduction=4):
         super().__init__()
         hidden = max(channels // reduction, 8)
@@ -1067,14 +929,14 @@ class LowSharedTemporalMixerLite(nn.Module):
         )
 
     def forward(self, low_ir, low_vi):
-        # low_ir, low_vi: [b, t, c, h, w]
+      
         b, t, c, h, w = low_ir.shape
 
         tok_ir = low_ir.mean(dim=(-1, -2))  # [b, t, c]
         tok_vi = low_vi.mean(dim=(-1, -2))  # [b, t, c]
 
-        shared = torch.cat([tok_ir, tok_vi], dim=-1)          # [b, t, 2c]
-        shared = rearrange(shared, 'b t c -> b c t')          # [b, 2c, t]
+        shared = torch.cat([tok_ir, tok_vi], dim=-1)          
+        shared = rearrange(shared, 'b t c -> b c t')          
         shared = self.temporal_pw(self.temporal_act(self.temporal_dw(shared)))
 
         ir_gate = self.ir_gate(shared)
@@ -1104,12 +966,6 @@ class ReconHeadLite(nn.Module):
 
 
 class FreqAwareFusionBlockLite(nn.Module):
-    """
-    Frequency-aware fusion block.
-
-    - low: temporal perturbation + shared temporal mixer + gated fusion
-    - high: sparse joint cross-modal spatio-temporal attention + gated fusion
-    """
     def __init__(self,
                  channels,
                  sparse_ratio=0.1,
@@ -1153,7 +1009,7 @@ class FreqAwareFusionBlockLite(nn.Module):
         low_ir_bt, high_ir_bt = self.decomp(ir_bt)
         low_vi_bt, high_vi_bt = self.decomp(vi_bt)
 
-        # low branch
+ 
         low_ir = rearrange(low_ir_bt, '(b t) c h w -> b t c h w', b=b, t=t)
         low_vi = rearrange(low_vi_bt, '(b t) c h w -> b t c h w', b=b, t=t)
 
@@ -1165,7 +1021,7 @@ class FreqAwareFusionBlockLite(nn.Module):
         low_vi_bt = rearrange(low_vi, 'b t c h w -> (b t) c h w')
         low_fused = self.low_fuse(low_ir_bt, low_vi_bt)
 
-        # high branch
+      
         high_ir = rearrange(high_ir_bt, '(b t) c h w -> b t c h w', b=b, t=t)
         high_vi = rearrange(high_vi_bt, '(b t) c h w -> b t c h w', b=b, t=t)
 
@@ -1225,7 +1081,7 @@ class FTPFusion(nn.Module):
             Conv3DLite(num_features * 4, num_features * 4),
         )
 
-        # Pre-fusion temporal refinement.
+
         self.pre_fusion_ir_2 = TemporalRefineLite(num_features * 2, pre_fusion_temporal_blocks[1])
         self.pre_fusion_vi_2 = TemporalRefineLite(num_features * 2, pre_fusion_temporal_blocks[1])
         self.pre_fusion_ir_3 = TemporalRefineLite(num_features * 4, pre_fusion_temporal_blocks[2])
