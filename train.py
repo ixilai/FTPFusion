@@ -1,4 +1,3 @@
-"""Train the released FTPFusion network on paired infrared and visible sequences."""
 import argparse
 import math
 import os
